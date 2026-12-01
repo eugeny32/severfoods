@@ -16,19 +16,17 @@ $meal_type   = in_array($_GET['meal_type'] ?? '', ['breakfast','lunch','dinner',
                ? $_GET['meal_type'] : 'all';
 $report_type = ($_GET['report_type'] ?? 'meals') === 'dry_rations' ? 'dry_rations' : 'meals';
 $dry_type    = in_array($_GET['dry_type'] ?? '', ['dry_ration','field']) ? $_GET['dry_type'] : 'all';
-$point_id    = (isset($_GET['point_id']) && ctype_digit((string)($_GET['point_id'])))
-               ? (int)$_GET['point_id'] : null;
 
 $user_role    = $_SESSION['role']              ?? 'admin';
 $is_super     = ($user_role === 'super_admin');
 $assigned_pid = $_SESSION['assigned_point_id'] ?? null;
-if (!$is_super && $assigned_pid) $point_id = $assigned_pid;
+$point_ids = reportPointIds($_GET, $is_super, $assigned_pid);
+[$mealFilterSql, $mealFilterParams] = reportMealFilterSql($point_ids, $_GET);
 
 // Тот же фильтр по организациям и по конкретным сотрудникам, что и на экране
 // отчёта (см. reports.php). Условие собирается общим помощником: если бы оно
 // здесь отличалось, в файле оказался бы не тот набор строк, что видел
 // человек, — и заметили бы это нескоро.
-$selected_orgs = selectedOrganizations($pdo, $_GET['orgs'] ?? null);
 
 // Регион — см. src/regions.php. Только для супер-администратора, только чтение.
 //
@@ -59,6 +57,7 @@ if ($region !== currentRegionKey()) {
 // Список id сотрудников сверяется с базой ПОСЛЕ переключения региона —
 // иначе для чужого региона в фильтр прошли бы id из своей базы, которых там
 // может и не быть (или, наоборот, отфильтровался бы кто-то не тот).
+$selected_orgs = selectedOrganizations($pdo, $_GET['orgs'] ?? null);
 $selected_employees = selectedEmployeeIds($pdo, $_GET['emp'] ?? null);
 
 if ($report_type === 'dry_rations') {
@@ -149,7 +148,7 @@ $sql = "SELECT ml.scanned_at, $scannedLocal AS scanned_local, e.full_name, e.org
           AND ml.access_granted = 1";
 $params = [':s' => $start_date, ':e' => $end_date];
 if ($meal_type !== 'all') { $sql .= " AND ml.meal_type = :mt";  $params[':mt']  = $meal_type; }
-if ($point_id)            { $sql .= " AND ml.meal_point_id = :pid"; $params[':pid'] = $point_id; }
+$sql .= $mealFilterSql; $params += $mealFilterParams;
 [$orgSql, $orgParams] = orgFilterSql($selected_orgs);
 $sql .= $orgSql; $params += $orgParams;
 [$empSql, $empParams] = employeeFilterSql($selected_employees, 'ml.employee_id');

@@ -18,7 +18,6 @@ $end_date    = preg_replace('/[^0-9\-]/', '', $_GET['end_date']   ?? localToday(
 $meal_type   = in_array($_GET['meal_type'] ?? '', ['breakfast','lunch','dinner','night','all']) ? $_GET['meal_type'] : 'all';
 $report_type = in_array($_GET['report_type'] ?? '', ['meals','dry_rations']) ? $_GET['report_type'] : 'meals';
 $export      = $_GET['export']      ?? null;
-$point_id    = isset($_GET['point_id']) && $_GET['point_id'] !== '' ? (int)$_GET['point_id'] : null;
 $unassigned_only = !empty($_GET['unassigned_only']);
 $out_of_schedule_only = !empty($_GET['out_of_schedule_only']);
 $source = in_array($_GET['source'] ?? '', ['bulk','manual','offline','scanner','all']) ? $_GET['source'] : 'all';
@@ -79,18 +78,16 @@ $orgQuery = $selected_orgs
     ? '&' . http_build_query(['orgs' => $selected_orgs])
     : '';
 
-// Доступные точки
-$points = [];
-if ($is_super_admin) {
-    $points = getMealPoints($pdo);
-    $filter_point_id = $point_id;
-} elseif ($assigned_pid) {
-    $pt = getMealPointById($pdo, $assigned_pid);
-    if ($pt) $points = [$pt];
-    $filter_point_id = $assigned_pid;
-} else {
-    $filter_point_id = null;
-}
+// Доступные точки, включая закрытые точки с историей питания.
+$can_select_points = $is_super_admin || !$assigned_pid;
+$points = $can_select_points && $report_type === 'meals' ? getMealPoints($pdo, false) : [];
+$point_ids = reportPointIds($_GET, $is_super_admin, $assigned_pid);
+[$mealFilterSql, $mealFilterParams] = reportMealFilterSql($point_ids, $_GET);
+$mealQuery = '&' . http_build_query([
+    'point_ids' => $point_ids,
+    'source' => $source,
+    'unassigned_only' => $unassigned_only ? 1 : null,
+]);
 
 // Запрос
 // Местное время считаем по часовому поясу КОНКРЕТНОЙ точки питания (meal_points.tz_offset),
@@ -107,10 +104,7 @@ $sql = "SELECT ml.id, ml.scanned_at, $scannedLocal AS scanned_local, e.full_name
 $params = [':start' => $start_date, ':end' => $end_date];
 
 if ($meal_type !== 'all') { $sql .= " AND ml.meal_type = :mt"; $params[':mt'] = $meal_type; }
-if ($filter_point_id)     { $sql .= " AND ml.meal_point_id = :pid"; $params[':pid'] = $filter_point_id; }
-if ($unassigned_only)     { $sql .= " AND ml.meal_point_id IS NULL"; }
-if ($source === 'scanner') { $sql .= " AND (ml.scanner_ip IS NULL OR ml.scanner_ip NOT IN ('bulk','manual','offline'))"; }
-elseif ($source !== 'all') { $sql .= " AND ml.scanner_ip = :src"; $params[':src'] = $source; }
+$sql .= $mealFilterSql; $params += $mealFilterParams;
 [$orgSql, $orgParams] = orgFilterSql($selected_orgs);
 $sql .= $orgSql; $params += $orgParams;
 [$empSql, $empParams] = employeeFilterSql($selected_employees, 'ml.employee_id');
@@ -183,9 +177,7 @@ $sqlEmp = "SELECT e.id, e.full_name, e.organization, e.department,
              AND ml.access_granted = 1";
 $paramsEmp = [':start' => $start_date, ':end' => $end_date];
 if ($meal_type !== 'all')  { $sqlEmp .= " AND ml.meal_type = :mt";        $paramsEmp[':mt']  = $meal_type; }
-if ($filter_point_id)      { $sqlEmp .= " AND ml.meal_point_id = :pid";   $paramsEmp[':pid'] = $filter_point_id; }
-if ($source === 'scanner') { $sqlEmp .= " AND (ml.scanner_ip IS NULL OR ml.scanner_ip NOT IN ('bulk','manual','offline'))"; }
-elseif ($source !== 'all') { $sqlEmp .= " AND ml.scanner_ip = :src"; $paramsEmp[':src'] = $source; }
+$sqlEmp .= $mealFilterSql; $paramsEmp += $mealFilterParams;
 [$orgSqlEmp, $orgParamsEmp] = orgFilterSql($selected_orgs, 'e.organization', 'eorg');
 $sqlEmp .= $orgSqlEmp; $paramsEmp += $orgParamsEmp;
 [$empSqlEmp, $empParamsEmp] = employeeFilterSql($selected_employees, 'e.id', 'semp');
@@ -285,6 +277,11 @@ arsort($by_point); arsort($by_org);
     display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-end;
 }
 .filter-bar .form-group { flex: 1; min-width: 130px; }
+.report-point-filter { flex: 1 1 100%; min-width: 0; border: 0; padding: 0; margin: 0; }
+.report-point-filter legend { font-weight: 600; margin-bottom: 6px; }
+.report-point-options { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.report-point-options label { display: inline-flex; align-items: center; gap: 6px; }
+.report-point-options input { width: auto; margin: 0; }
 
 /* Фильтр по организациям — чипы с чекбоксами. Список бывает длинным,
    поэтому он переносится по строкам и ограничен по высоте прокруткой. */
@@ -342,7 +339,7 @@ th.sortable:not(.asc):not(.desc) .sort-icon::after { content:'⇅'; }
     <?php if (count($available_regions) > 1): ?>
     <div class="form-group">
         <label><i class="fas fa-earth-americas"></i> Регион</label>
-        <select name="region" onchange="this.form.submit()">
+        <select name="region" onchange="this.form.querySelectorAll('.report-point-options input').forEach(input => input.checked = false); this.form.submit()">
             <?php foreach ($available_regions as $rKey => $rInfo): ?>
             <option value="<?= htmlspecialchars($rKey) ?>" <?= $region===$rKey?'selected':'' ?>><?= htmlspecialchars($rInfo['label']) ?></option>
             <?php endforeach; ?>
@@ -386,20 +383,20 @@ th.sortable:not(.asc):not(.desc) .sort-icon::after { content:'⇅'; }
         </select>
     </div>
     <?php endif; ?>
-    <?php if ($is_super_admin && !empty($points)): ?>
-    <div class="form-group">
-        <label><i class="fas fa-map-marker-alt"></i> Точка</label>
-        <select name="point_id">
-            <option value="">Все точки</option>
+    <?php if ($points): ?>
+    <fieldset class="report-point-filter">
+        <legend><i class="fas fa-map-marker-alt"></i> Точки питания</legend>
+        <div class="report-point-options">
             <?php foreach ($points as $pt): ?>
-            <option value="<?= $pt['id'] ?>" <?= $filter_point_id==$pt['id']?'selected':'' ?>>
+            <label>
+                <input type="checkbox" name="point_ids[]" value="<?= (int)$pt['id'] ?>"
+                    <?= in_array((int)$pt['id'], $point_ids, true) ? 'checked' : '' ?>>
                 <?= htmlspecialchars($pt['point_name']) ?>
-            </option>
+            </label>
             <?php endforeach; ?>
-        </select>
-    </div>
-    <?php elseif ($assigned_pid): ?>
-    <input type="hidden" name="point_id" value="<?= $assigned_pid ?>">
+        </div>
+        <small>Без отметок — все точки</small>
+    </fieldset>
     <?php endif; ?>
     <?php if ($report_type === 'meals'): ?>
     <div class="form-group">
@@ -483,10 +480,10 @@ th.sortable:not(.asc):not(.desc) .sort-icon::after { content:'⇅'; }
         <label>&nbsp;</label>
         <div style="display:flex;gap:8px">
             <button type="submit" class="btn btn-primary"><i class="fas fa-search"></i> Применить</button>
-            <a href="export_excel.php?start_date=<?= $start_date ?>&end_date=<?= $end_date ?>&report_type=<?= $report_type ?>&meal_type=<?= $meal_type ?>&dry_type=<?= $dry_type ?>&region=<?= urlencode($region) ?><?= $filter_point_id?'&point_id='.$filter_point_id:'' ?><?= $orgQuery ?><?= $empQuery ?>"
+            <a href="export_excel.php?start_date=<?= $start_date ?>&end_date=<?= $end_date ?>&report_type=<?= $report_type ?>&meal_type=<?= $meal_type ?>&dry_type=<?= $dry_type ?>&region=<?= urlencode($region) ?><?= htmlspecialchars($mealQuery, ENT_QUOTES, 'UTF-8') ?><?= $orgQuery ?><?= $empQuery ?>"
                class="btn btn-success" style="background:#1d6f42"><i class="fas fa-table"></i> Excel (детали)</a>
             <?php if ($report_type !== 'dry_rations'): ?>
-            <a href="export_excel_employees.php?start_date=<?= $start_date ?>&end_date=<?= $end_date ?>&meal_type=<?= $meal_type ?>&region=<?= urlencode($region) ?><?= $filter_point_id?'&point_id='.$filter_point_id:'' ?><?= $orgQuery ?><?= $empQuery ?>"
+            <a href="export_excel_employees.php?start_date=<?= $start_date ?>&end_date=<?= $end_date ?>&meal_type=<?= $meal_type ?>&region=<?= urlencode($region) ?><?= htmlspecialchars($mealQuery, ENT_QUOTES, 'UTF-8') ?><?= $orgQuery ?><?= $empQuery ?>"
                class="btn btn-success" style="background:#15803d"><i class="fas fa-users"></i> Excel (сотрудники)</a>
             <?php endif; ?>
         </div>
@@ -755,7 +752,7 @@ $dryField     = count(array_filter($dryLogs, fn($r) => $r['ration_type'] === 'fi
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:6px"><path d="M17 21v-2a4 4 0 00-4-4H5a4 4 0 00-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 00-3-3.87"/><path d="M16 3.13a4 4 0 010 7.75"/></svg>
             Сводный отчёт по сотрудникам (<?= count($empStats) ?> чел.)
         </div>
-        <a href="export_excel_employees.php?start_date=<?= $start_date ?>&end_date=<?= $end_date ?>&meal_type=<?= $meal_type ?>&region=<?= urlencode($region) ?><?= $filter_point_id?'&point_id='.$filter_point_id:'' ?><?= $orgQuery ?>"
+        <a href="export_excel_employees.php?start_date=<?= $start_date ?>&end_date=<?= $end_date ?>&meal_type=<?= $meal_type ?>&region=<?= urlencode($region) ?><?= htmlspecialchars($mealQuery, ENT_QUOTES, 'UTF-8') ?><?= $orgQuery ?><?= $empQuery ?>"
            class="btn btn-success" style="background:#15803d;padding:6px 14px;font-size:12px;text-decoration:none;border-radius:7px;color:#fff;font-weight:600">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:4px"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><line x1="9" y1="15" x2="15" y2="15"/></svg>
             Excel

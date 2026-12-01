@@ -662,6 +662,42 @@ function selectedEmployeeIds(PDO $pdo, $raw): array
     return array_values(array_intersect($ids, $known));
 }
 
+/**
+ * Точки питания из нового фильтра или старой ссылки с одной точкой.
+ * Назначенная точка администратора имеет приоритет над параметрами запроса.
+ */
+function reportPointIds(array $query, bool $isSuper, ?int $assignedPointId): array
+{
+    if (!$isSuper && $assignedPointId) return [$assignedPointId];
+
+    $raw = $query['point_ids'] ?? [$query['point_id'] ?? null];
+    if (!is_array($raw)) return [];
+
+    $ids = [];
+    foreach ($raw as $value) {
+        if (!is_int($value) && !is_string($value)) continue;
+        $id = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        if ($id !== false) $ids[$id] = $id;
+    }
+    return array_values($ids);
+}
+
+function reportMealFilterSql(array $pointIds, array $query): array
+{
+    [$sql, $params] = employeeFilterSql($pointIds, 'ml.meal_point_id', 'point');
+    if (!empty($query['unassigned_only'])) $sql .= " AND ml.meal_point_id IS NULL";
+
+    $source = $query['source'] ?? 'all';
+    if ($source === 'scanner') {
+        $sql .= " AND (ml.scanner_ip IS NULL OR ml.scanner_ip NOT IN ('bulk','manual','offline'))";
+    } elseif (in_array($source, ['bulk', 'manual', 'offline'], true)) {
+        $sql .= " AND ml.scanner_ip = :src";
+        $params[':src'] = $source;
+    }
+
+    return [$sql, $params];
+}
+
 // ─── Блокировка организации ───────────────────────────
 
 /**

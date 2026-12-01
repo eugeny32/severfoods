@@ -10,13 +10,12 @@ $start_date = preg_replace('/[^0-9\-]/', '', $_GET['start_date'] ?? date('Y-m-d'
 $end_date   = preg_replace('/[^0-9\-]/', '', $_GET['end_date']   ?? localToday());
 $meal_type  = in_array($_GET['meal_type'] ?? '', ['breakfast','lunch','dinner','night'])
               ? $_GET['meal_type'] : 'all';
-$point_id   = (isset($_GET['point_id']) && ctype_digit((string)$_GET['point_id']))
-              ? (int)$_GET['point_id'] : null;
 
 $user_role    = $_SESSION['role']              ?? 'admin';
 $is_super     = ($user_role === 'super_admin');
 $assigned_pid = $_SESSION['assigned_point_id'] ?? null;
-if (!$is_super && $assigned_pid) $point_id = $assigned_pid;
+$point_ids = reportPointIds($_GET, $is_super, $assigned_pid);
+[$mealFilterSql, $mealFilterParams] = reportMealFilterSql($point_ids, $_GET);
 
 // Тот же фильтр по организациям, что и на экране отчёта (см. reports.php).
 $selected_orgs = selectedOrganizations($pdo, $_GET['orgs'] ?? null);
@@ -68,7 +67,7 @@ $sql = "SELECT e.id, e.full_name, e.organization, e.department,
           AND ml.access_granted = 1";
 $params = [':s' => $start_date, ':e' => $end_date];
 if ($meal_type !== 'all') { $sql .= " AND ml.meal_type = :mt";      $params[':mt']  = $meal_type; }
-if ($point_id)            { $sql .= " AND ml.meal_point_id = :pid"; $params[':pid'] = $point_id; }
+$sql .= $mealFilterSql; $params += $mealFilterParams;
 [$orgSql, $orgParams] = orgFilterSql($selected_orgs);
 $sql .= $orgSql; $params += $orgParams;
 [$empSql, $empParams] = employeeFilterSql($selected_employees, 'e.id', 'semp');
@@ -85,25 +84,29 @@ $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
 $orgSqlDry .= $empSqlDry; $orgParamsDry += $empParamsDry;
 $dryByEmp = [];
 $dryDetails = [];
-try {
-    $stmtDry = $pdo->prepare(
-        "SELECT dr.employee_id, dr.ration_date, dr.ration_type, dr.status,
-                e.full_name, e.organization, e.department, e.vjg_type,
-                op.full_name as created_by_name
-         FROM dry_rations dr
-         JOIN employees e ON dr.employee_id = e.id
-         LEFT JOIN employees op ON dr.created_by = op.id
-         WHERE dr.ration_date BETWEEN :s AND :e" . $orgSqlDry . "
-         ORDER BY e.organization, e.full_name, dr.ration_date"
-    );
-    $stmtDry->execute([':s' => $start_date, ':e' => $end_date] + $orgParamsDry);
-    $dryDetails = $stmtDry->fetchAll(PDO::FETCH_ASSOC);
-    foreach ($dryDetails as $d) {
-        if ($d['status'] === 'active') {
-            $dryByEmp[$d['employee_id']] = ($dryByEmp[$d['employee_id']] ?? 0) + 1;
+// В выдачах сухого пайка нет ID точки питания.
+$includeDryRations = !$point_ids && empty($_GET['unassigned_only']);
+if ($includeDryRations) {
+    try {
+        $stmtDry = $pdo->prepare(
+            "SELECT dr.employee_id, dr.ration_date, dr.ration_type, dr.status,
+                    e.full_name, e.organization, e.department, e.vjg_type,
+                    op.full_name as created_by_name
+             FROM dry_rations dr
+             JOIN employees e ON dr.employee_id = e.id
+             LEFT JOIN employees op ON dr.created_by = op.id
+             WHERE dr.ration_date BETWEEN :s AND :e" . $orgSqlDry . "
+             ORDER BY e.organization, e.full_name, dr.ration_date"
+        );
+        $stmtDry->execute([':s' => $start_date, ':e' => $end_date] + $orgParamsDry);
+        $dryDetails = $stmtDry->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($dryDetails as $d) {
+            if ($d['status'] === 'active') {
+                $dryByEmp[$d['employee_id']] = ($dryByEmp[$d['employee_id']] ?? 0) + 1;
+            }
         }
-    }
-} catch (PDOException $e) {}
+    } catch (PDOException $e) {}
+}
 
 // Enrich rows with dry_rations count
 foreach ($rows as &$r) {
@@ -168,7 +171,7 @@ echo '</Row>' . "\n";
 
 // Column headers
 $headers = ['Организация', 'ФИО', 'Подразделение', 'Завтраки', 'Обеды', 'Ужины', 'Ночное',
-            'Приёмов пищи', 'Дней в столовой', 'Сух. паёк (дней)'];
+            'Приёмов пищи', 'Дней в столовой', $includeDryRations ? 'Сух. паёк (дней)' : 'Сух. паёк (без привязки к точке)'];
 echo '<Row ss:Height="24">' . "\n";
 foreach ($headers as $h) {
     echo '<Cell ss:StyleID="s_head"><Data ss:Type="String">' . ec($h) . '</Data></Cell>' . "\n";
@@ -210,7 +213,11 @@ foreach ($byOrg as $org => $emps) {
         }
         echo '<Cell ss:StyleID="s_num"><Data ss:Type="Number">'  . (int)$emp['meals']          . '</Data></Cell>' . "\n";
         echo '<Cell ss:StyleID="s_num"><Data ss:Type="Number">'  . (int)$emp['days']           . '</Data></Cell>' . "\n";
-        echo '<Cell ss:StyleID="' . $dryStyle . '"><Data ss:Type="Number">' . (int)$emp['dry_rations'] . '</Data></Cell>' . "\n";
+        if ($includeDryRations) {
+            echo '<Cell ss:StyleID="' . $dryStyle . '"><Data ss:Type="Number">' . (int)$emp['dry_rations'] . '</Data></Cell>' . "\n";
+        } else {
+            echo '<Cell><Data ss:Type="String">—</Data></Cell>' . "\n";
+        }
         echo '</Row>' . "\n";
     }
 
@@ -222,7 +229,11 @@ foreach ($byOrg as $org => $emps) {
     }
     echo '<Cell ss:StyleID="s_subn"><Data ss:Type="Number">' . $orgMeals . '</Data></Cell>' . "\n";
     echo '<Cell ss:StyleID="s_subn"><Data ss:Type="Number">' . $orgDays  . '</Data></Cell>' . "\n";
-    echo '<Cell ss:StyleID="s_subn"><Data ss:Type="Number">' . $orgDry   . '</Data></Cell>' . "\n";
+    if ($includeDryRations) {
+        echo '<Cell ss:StyleID="s_subn"><Data ss:Type="Number">' . $orgDry   . '</Data></Cell>' . "\n";
+    } else {
+        echo '<Cell><Data ss:Type="String">—</Data></Cell>' . "\n";
+    }
     echo '</Row>' . "\n";
 
     // Spacer
@@ -237,7 +248,11 @@ foreach (MEAL_COLS as $mt) {
 }
 echo '<Cell ss:StyleID="s_total"><Data ss:Type="Number">' . $grandMeals . '</Data></Cell>' . "\n";
 echo '<Cell ss:StyleID="s_total"><Data ss:Type="Number">' . $grandDays  . '</Data></Cell>' . "\n";
-echo '<Cell ss:StyleID="s_total"><Data ss:Type="Number">' . $grandDry   . '</Data></Cell>' . "\n";
+if ($includeDryRations) {
+    echo '<Cell ss:StyleID="s_total"><Data ss:Type="Number">' . $grandDry   . '</Data></Cell>' . "\n";
+} else {
+    echo '<Cell><Data ss:Type="String">—</Data></Cell>' . "\n";
+}
 echo '</Row>' . "\n";
 
 echo '</Table>' . "\n";
